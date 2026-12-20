@@ -22,27 +22,46 @@ fn hide_tokio_window(command: &mut tokio::process::Command) {
 fn hide_tokio_window(_command: &mut tokio::process::Command) {}
 
 pub(super) fn command_first_line(cmd: &str, args: &[&str]) -> Option<String> {
-    let mut command = std::process::Command::new(command_path_for_spawn(cmd));
+    command_first_line_in(&command_search_dirs(), cmd, args)
+}
+
+fn command_first_line_in(dirs: &[PathBuf], cmd: &str, args: &[&str]) -> Option<String> {
+    let output = run_command_in(dirs, cmd, args)?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let text = if stdout.trim().is_empty() {
+        stderr.as_ref()
+    } else {
+        stdout.as_ref()
+    };
+    let line = text.lines().next().unwrap_or("").trim().to_string();
+    Some(line).filter(|line| !line.is_empty())
+}
+
+fn run_command_in(dirs: &[PathBuf], cmd: &str, args: &[&str]) -> Option<std::process::Output> {
+    run_command_at(&command_path_for_spawn_in(dirs, cmd), args, Some(dirs))
+}
+
+fn run_command_at(
+    path: &Path,
+    args: &[&str],
+    dirs: Option<&[PathBuf]>,
+) -> Option<std::process::Output> {
+    let mut command = std::process::Command::new(path);
     hide_window(&mut command);
-    if let Some(path) = cli_child_path_env() {
-        command.env("PATH", path);
+    let child_path = match dirs {
+        Some(dirs) => cli_child_path_env_from(dirs),
+        None => cli_child_path_env(),
+    };
+    if let Some(path_env) = child_path {
+        // 只设 PATH；Windows 环境键大小写不敏感，再写一份 Path 会被拼成
+        // `PATH=...;Path=...`，导致 cmd 无法解析测试/补充的目录。
+        command.env("PATH", path_env);
     }
-    command
-        .args(args)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            let stdout = String::from_utf8_lossy(&o.stdout);
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            let text = if stdout.trim().is_empty() {
-                stderr.as_ref()
-            } else {
-                stdout.as_ref()
-            };
-            text.lines().next().unwrap_or("").trim().to_string()
-        })
-        .filter(|s| !s.is_empty())
+    // Rust std 在 Windows 上会自动用 cmd.exe 启动 .cmd/.bat，并按 CreateProcess
+    // 规则转义参数；这里不能再手拼 shell 命令行，否则 & | > % 等会被二次解释。
+    let output = command.args(args).output();
+    output.ok().filter(|output| output.status.success())
 }
 
 const DEX_CLI_TIMEOUT_SECS: u64 = 8;
@@ -148,7 +167,25 @@ fn parse_json_output(stdout: &str) -> Option<Value> {
     None
 }
 
-fn command_candidate_is_file(path: &Path) -> bool {
+/// 没有扩展名的候选名在 Windows 上同样会被 CreateProcess 隐式补 PATHEXT，
+/// 但 npm 全局目录会同时放无扩展名的 `#!/bin/sh` 启动脚本；只有该文件自身
+/// 带 Windows 可执行扩展名时才可直接 spawn，避免优先选中并报 WinError 193。
+#[cfg(windows)]
+fn command_candidate_is_executable(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "exe" | "com" | "cmd" | "bat"
+                )
+            })
+}
+
+#[cfg(not(windows))]
+fn command_candidate_is_executable(path: &Path) -> bool {
     path.is_file()
 }
 
@@ -156,6 +193,23 @@ fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
     if !paths.iter().any(|existing| existing == &path) {
         paths.push(path);
     }
+}
+
+fn command_candidate_paths(dir: &Path, cmd: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let base = dir.join(cmd);
+    #[cfg(windows)]
+    {
+        // Windows 可执行候选优先：npm 同目录的无扩展名 claude 是 `#!/bin/sh`，不能先命中。
+        for ext in ["exe", "cmd", "bat", "com"] {
+            push_unique_path(&mut out, dir.join(format!("{cmd}.{ext}")));
+            if base.extension().is_some() {
+                push_unique_path(&mut out, base.with_extension(ext));
+            }
+        }
+    }
+    push_unique_path(&mut out, base);
+    out
 }
 
 /// Codex 桌面内置 CLI（`codex`）所在目录：同时覆盖旧版 `Codex.app` 与新版 `ChatGPT.app`，
@@ -186,8 +240,12 @@ fn codex_desktop_cli_search_dirs() -> Vec<PathBuf> {
 }
 
 pub(super) fn command_search_dirs() -> Vec<PathBuf> {
+    command_search_dirs_from(std::env::var_os("PATH").or_else(|| std::env::var_os("Path")))
+}
+
+fn command_search_dirs_from(path_var: Option<std::ffi::OsString>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(paths) = std::env::var_os("PATH") {
+    if let Some(paths) = path_var {
         for dir in std::env::split_paths(&paths) {
             push_unique_path(&mut dirs, dir);
         }
@@ -234,38 +292,55 @@ pub(super) fn command_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+// Windows 环境变量名大小写不敏感，测试与实现共用同一写法避免各写一份。
+const COMMAND_SEARCH_PATH_VAR: &str = "PATH";
+
 /// GUI 发布版进程（从 Finder/Dock 启动的 .app）PATH 往往只有系统目录，
 /// 不含 `~/.npm-global/bin`、`~/.n/bin` 等用户安装目录。spawn CLI 时若不补充
 /// PATH，npm 全局安装的 CLI（脚本 shebang 走 `env node`，如 dsh）会因找不到
 /// node 而退出，导致「已安装却被误判为未安装 / 下载失败」。
 /// 这里把 `command_search_dirs()` 的完整目录合并为子进程 PATH（保持原 PATH 顺序）。
 fn cli_child_path_env() -> Option<String> {
-    let dirs = command_search_dirs();
+    cli_child_path_env_from(&command_search_dirs())
+}
+
+fn cli_child_path_env_from(dirs: &[PathBuf]) -> Option<String> {
     if dirs.is_empty() {
         return None;
     }
-    std::env::join_paths(dirs)
+    std::env::join_paths(dirs.iter().map(|dir| dir.as_os_str()))
         .ok()
         .map(|path| path.to_string_lossy().into_owned())
 }
 
 pub(super) fn find_command_path(cmd: &str) -> Option<PathBuf> {
+    find_command_path_in(&command_search_dirs(), cmd)
+}
+
+fn command_path_for_spawn_in(dirs: &[PathBuf], cmd: &str) -> PathBuf {
+    find_command_path_in(dirs, cmd).unwrap_or_else(|| PathBuf::from(cmd))
+}
+
+fn find_command_path_in(dirs: &[PathBuf], cmd: &str) -> Option<PathBuf> {
     if cmd.contains(std::path::MAIN_SEPARATOR) {
         let path = PathBuf::from(cmd);
-        return command_candidate_is_file(&path).then_some(path);
-    }
-    for dir in command_search_dirs() {
-        let candidate = dir.join(cmd);
-        if command_candidate_is_file(&candidate) {
-            return Some(candidate);
+        if command_candidate_is_executable(&path) {
+            return Some(path);
         }
         #[cfg(windows)]
-        {
-            for ext in ["exe", "cmd", "bat"] {
-                let candidate = dir.join(format!("{cmd}.{ext}"));
-                if command_candidate_is_file(&candidate) {
+        if let Some(dir) = path.parent() {
+            for candidate in command_candidate_paths(dir, &path.to_string_lossy()) {
+                if command_candidate_is_executable(&candidate) {
                     return Some(candidate);
                 }
+            }
+        }
+        return None;
+    }
+    for dir in dirs {
+        for candidate in command_candidate_paths(&dir, cmd) {
+            if command_candidate_is_executable(&candidate) {
+                return Some(candidate);
             }
         }
     }
@@ -287,37 +362,32 @@ pub(super) fn get_cli_version_flexible(cmd: &str) -> Option<String> {
 }
 
 pub(super) fn get_cli_version(cmd: &str, args: &[&str]) -> Option<String> {
-    let mut command = std::process::Command::new(command_path_for_spawn(cmd));
-    hide_window(&mut command);
-    if let Some(path) = cli_child_path_env() {
-        command.env("PATH", path);
+    get_cli_version_in(&command_search_dirs(), cmd, args)
+}
+
+fn get_cli_version_in(dirs: &[PathBuf], cmd: &str, args: &[&str]) -> Option<String> {
+    let output = run_command_in(dirs, cmd, args)?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let text = if stdout.trim().is_empty() {
+        stderr.as_ref()
+    } else {
+        stdout.as_ref()
+    };
+    let version = text.lines().next().unwrap_or("").trim().to_string();
+    if version.is_empty() {
+        None
+    } else {
+        Some(version)
     }
-    command.args(args).output().ok().and_then(|o| {
-        if o.status.success() {
-            let stdout = String::from_utf8_lossy(&o.stdout);
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            let text = if stdout.trim().is_empty() {
-                stderr.as_ref()
-            } else {
-                stdout.as_ref()
-            };
-            let version = text.lines().next().unwrap_or("").trim().to_string();
-            if version.is_empty() {
-                None
-            } else {
-                Some(version)
-            }
-        } else {
-            None
-        }
-    })
 }
 
 pub(super) async fn run_readonly_cli_command(binary: &str, args: &[&str]) -> ReadonlyCliResult {
-    let mut command = tokio::process::Command::new(command_path_for_spawn(binary));
+    let path = command_path_for_spawn(binary);
+    let mut command = tokio::process::Command::new(&path);
     hide_tokio_window(&mut command);
-    if let Some(path) = cli_child_path_env() {
-        command.env("PATH", path);
+    if let Some(child_path) = cli_child_path_env() {
+        command.env("PATH", child_path);
     }
     command.args(args);
     let command_future = command.output();
@@ -586,5 +656,99 @@ mod tests {
             path.ends_with("Applications/ChatGPT.app/Contents/Resources")
                 && !path.starts_with("/Applications/")
         }));
+    }
+
+    #[cfg(windows)]
+    fn synthetic_npm_claude_dir() -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir()
+            .join("dex cli 中文 路径")
+            .join(deecodex::accounts::generate_id());
+        let npm_dir = root.join("npm global");
+        let package_dir = npm_dir
+            .join("node_modules")
+            .join("@anthropic-ai")
+            .join("claude-code")
+            .join("bin");
+        std::fs::create_dir_all(&package_dir).unwrap();
+        std::fs::write(
+            npm_dir.join("claude"),
+            "#!/bin/sh\nexec \"$basedir/node_modules/@anthropic-ai/claude-code/bin/claude.exe\" \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            npm_dir.join("claude.cmd"),
+            "@ECHO off\r\n@echo 2.1.322 (Claude Code)\r\n@exit /b 0\r\n",
+        )
+        .unwrap();
+        (root, npm_dir)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_skips_extensionless_npm_shim_and_prefers_cmd() {
+        let (root, npm_dir) = synthetic_npm_claude_dir();
+
+        let dirs = command_search_dirs_from(Some(npm_dir.clone().into_os_string()));
+        let found = find_command_path_in(&dirs, "claude");
+        let version = get_cli_version_in(&dirs, "claude", &["--version"]);
+        let launched = command_first_line_in(&dirs, "claude", &["--version"]);
+
+        assert_eq!(found.as_deref(), Some(npm_dir.join("claude.cmd").as_path()));
+        assert!(!command_candidate_is_executable(&npm_dir.join("claude")));
+        assert_eq!(version.as_deref(), Some("2.1.322 (Claude Code)"));
+        assert_eq!(launched.as_deref(), Some("2.1.322 (Claude Code)"));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_batch_arguments_are_not_reinterpreted_by_cmd() {
+        let (root, npm_dir) = synthetic_npm_claude_dir();
+        std::fs::write(
+            npm_dir.join("claude.cmd"),
+            "@ECHO off\r\n@echo NORMAL\r\n@echo ARG=[%1]\r\n@exit /b 0\r\n",
+        )
+        .unwrap();
+        let dirs = command_search_dirs_from(Some(npm_dir.into_os_string()));
+
+        let output = run_command_in(&dirs, "claude", &["--version&echo REVIEW_SECOND_COMMAND"])
+            .expect("合成 cmd 应可执行");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout
+                .lines()
+                .any(|line| line.trim() == "REVIEW_SECOND_COMMAND"),
+            "参数中的 & 不应执行第二条命令，实际输出: {stdout}"
+        );
+        assert!(
+            stdout.contains("ARG=[") && stdout.contains("--version&echo REVIEW_SECOND_COMMAND")
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_launches_bat_candidate() {
+        let root = std::env::temp_dir()
+            .join("dex cli bat 中文 路径")
+            .join(deecodex::accounts::generate_id());
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("claude.bat"),
+            "@ECHO off\r\n@echo 3.3.3 (Claude Code)\r\n@exit /b 0\r\n",
+        )
+        .unwrap();
+        let dirs = command_search_dirs_from(Some(root.clone().into_os_string()));
+
+        let found = find_command_path_in(&dirs, "claude").expect("应识别 .bat");
+        assert!(found.ends_with("claude.bat"));
+        assert_eq!(
+            get_cli_version_in(&dirs, "claude", &["--version"]).as_deref(),
+            Some("3.3.3 (Claude Code)")
+        );
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

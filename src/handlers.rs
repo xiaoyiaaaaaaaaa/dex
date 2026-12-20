@@ -18910,6 +18910,26 @@ data: [DONE]
     }
 
     #[test]
+    fn anthropic_messages_path_keeps_v1_once() {
+        assert_eq!(
+            anthropic_messages_path("https://api.anthropic.com"),
+            "v1/messages"
+        );
+        assert_eq!(
+            anthropic_messages_path("https://www.codexapis.com/v1"),
+            "messages"
+        );
+        assert_eq!(
+            anthropic_messages_path("https://api.deepseek.com/anthropic"),
+            "v1/messages"
+        );
+        assert_eq!(
+            join_proxy_upstream("https://www.codexapis.com/v1", "messages"),
+            "https://www.codexapis.com/v1/messages"
+        );
+    }
+
+    #[test]
     fn external_gateway_requires_configured_token() {
         assert!(protect_external_router(Router::new(), "0.0.0.0", None).is_err());
         assert!(

@@ -753,7 +753,12 @@ fn client_process_instances_for_spec(spec: &ClientAppSpec) -> Vec<Value> {
     } else {
         &[]
     };
-    for name in spec.process_names.iter().copied().chain(extra_scan.iter().copied()) {
+    for name in spec
+        .process_names
+        .iter()
+        .copied()
+        .chain(extra_scan.iter().copied())
+    {
         for instance in detect_process_instances(name) {
             let pid = instance
                 .get("pid")
@@ -2204,7 +2209,9 @@ fn remove_client_family_accounts(
                 .and_then(|selection| selection.account_id.as_deref())
                 .is_some_and(|id| target_ids.contains(id));
 
-            store.accounts.retain(|account| !target_ids.contains(&account.id));
+            store
+                .accounts
+                .retain(|account| !target_ids.contains(&account.id));
             for account in &mut store.accounts {
                 if account
                     .capability_account_id
@@ -2253,7 +2260,10 @@ fn remove_client_family_accounts(
                     super::activate_client_surface_account(
                         store,
                         &next_surface,
-                        next_surface.endpoints.first().map(|endpoint| endpoint.id.clone()),
+                        next_surface
+                            .endpoints
+                            .first()
+                            .map(|endpoint| endpoint.id.clone()),
                         false,
                     );
                 }
@@ -2335,15 +2345,16 @@ pub async fn dex_clean_config_impl(
         .map(|p| expand_home_path(p))
         .collect();
     if paths.is_empty() {
-        return Err(format!(
-            "暂未配置 {} 的配置文件清理路径",
-            spec.label
-        ));
+        return Err(format!("暂未配置 {} 的配置文件清理路径", spec.label));
     }
 
     // 先尽力退出正在运行的客户端进程，避免退出时把内存中的配置/登录态写回磁盘。
     let quit_result = dex_force_quit_client_impl(kind.clone());
-    tracing::debug!(client = spec.kind, quit_ok = quit_result.is_ok(), "清理前强制退出结果");
+    tracing::debug!(
+        client = spec.kind,
+        quit_ok = quit_result.is_ok(),
+        "清理前强制退出结果"
+    );
 
     let mut removed: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
@@ -2353,7 +2364,10 @@ pub async fn dex_clean_config_impl(
         }
         // 符号链接用 remove_file（只删链接本身），目录用 remove_dir_all，文件用 remove_file。
         let meta = std::fs::symlink_metadata(&path);
-        let is_symlink = meta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false);
+        let is_symlink = meta
+            .as_ref()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
         let result = if is_symlink || path.is_file() {
             std::fs::remove_file(&path)
         } else {
@@ -2372,7 +2386,11 @@ pub async fn dex_clean_config_impl(
         match remove_client_family_accounts(&data_dir, spec) {
             Ok(accounts) => {
                 removed_accounts = accounts;
-                tracing::info!(client = spec.kind, count = removed_accounts.len(), "已移除 DEX AI 账号");
+                tracing::info!(
+                    client = spec.kind,
+                    count = removed_accounts.len(),
+                    "已移除 DEX AI 账号"
+                );
             }
             Err(err) => {
                 account_failed = Some(err.clone());
@@ -3429,10 +3447,8 @@ mod tests {
     #[test]
     fn remove_client_family_accounts_guards_last_codex_account() {
         // 用临时账号库验证：清理时移除账号必须遵守「不能删到 Codex 代理账号为 0」。
-        let dir = std::env::temp_dir().join(format!(
-            "deecodex-clean-config-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("deecodex-clean-config-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let codex_cli = client_app_spec("codex_cli").unwrap();
@@ -3635,12 +3651,19 @@ mod tests {
         ];
 
         for (label, kind, client_options, upstream) in cases {
+            // Claude CLI 固定写用户级 ~/.claude/settings.json，不能用临时 config_path；
+            // 该用例改为等价的桌面路径写入，CLI 路径隔离由 client_integrations 单测覆盖。
+            let surface = if matches!(&kind, AccountClientKind::ClaudeCode) {
+                AccountClientSurface::Desktop
+            } else {
+                AccountClientSurface::Cli
+            };
             let mut account: Account = serde_json::from_value(serde_json::json!({
                 "id": "test-deepseek",
                 "name": format!("{label} · DeepSeek"),
                 "provider": "deepseek",
                 "client_kind": kind,
-                "client_surface": AccountClientSurface::Cli,
+                "client_surface": surface,
                 "upstream": upstream,
                 "api_key": "sk-test-deepseek",
                 "default_model": "deepseek-v4-pro[1m]",

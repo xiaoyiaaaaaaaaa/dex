@@ -407,8 +407,15 @@ pub fn apply(account: &mut Account, dry_run: bool) -> Result<ClientOperationRepo
 }
 
 fn apply_claude(account: &Account, dry_run: bool) -> Result<ClientOperationReport> {
+    apply_claude_to_path(account, dry_run, claude_config_path(account))
+}
+
+fn apply_claude_to_path(
+    account: &Account,
+    dry_run: bool,
+    config_path: PathBuf,
+) -> Result<ClientOperationReport> {
     let command = command_status_for_account(account);
-    let config_path = claude_config_path(account);
     let current = read_json_object(&config_path)?;
     if client_surface(account) == AccountClientSurface::Desktop
         && is_claude_desktop_config_library(account, &config_path, &current)
@@ -795,7 +802,11 @@ fn command_status_for(kind: &AccountClientKind) -> ClientCommandStatus {
             error: None,
         };
     }
-    let mut probe = Command::new(command);
+    command_status_at(command, &resolve_command_path(command))
+}
+
+fn command_status_at(command: &str, program: &Path) -> ClientCommandStatus {
+    let mut probe = Command::new(program);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -840,6 +851,33 @@ fn command_status_for_account(account: &Account) -> ClientCommandStatus {
     command_status_for(&account.client_kind)
 }
 
+fn resolve_command_path(command: &str) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    resolve_command_path_in(command, cli_command_path_env().as_deref(), &cwd)
+}
+
+fn resolve_command_path_in(command: &str, paths: Option<&std::ffi::OsStr>, cwd: &Path) -> PathBuf {
+    which::which_in(command, paths, cwd).unwrap_or_else(|_| PathBuf::from(command))
+}
+
+fn cli_command_path_env() -> Option<std::ffi::OsString> {
+    let mut dirs = std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+        .unwrap_or_default();
+    if let Some(home) = crate::config::home_dir() {
+        dirs.extend(
+            [".local/bin", ".npm-global/bin", ".cargo/bin"]
+                .into_iter()
+                .map(|rel| home.join(rel)),
+        );
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        dirs.push(PathBuf::from(appdata).join("npm"));
+    }
+    std::env::join_paths(dirs).ok()
+}
+
 fn client_surface(account: &Account) -> AccountClientSurface {
     if account.client_kind.supports_desktop_surface() {
         account.client_surface.clone()
@@ -865,13 +903,33 @@ fn claude_config_file_label(account: &Account) -> &'static str {
 }
 
 fn claude_config_path(account: &Account) -> PathBuf {
-    configured_path(account, "config_path").unwrap_or_else(|| {
-        if client_surface(account) == AccountClientSurface::Desktop {
-            claude_desktop_default_config_path()
-        } else {
-            home_path(&[".claude", "settings.json"])
+    let home = crate::config::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    claude_config_path_for_home(account, &home)
+}
+
+fn claude_config_path_for_home(account: &Account, home: &Path) -> PathBuf {
+    if let Some(path) = configured_path(account, "config_path") {
+        if client_surface(account) == AccountClientSurface::Cli
+            && claude_path_is_desktop_config(&path)
+        {
+            return home.join(".claude").join("settings.json");
         }
-    })
+        return path;
+    }
+    if client_surface(account) == AccountClientSurface::Desktop {
+        claude_desktop_default_config_path()
+    } else {
+        home.join(".claude").join("settings.json")
+    }
+}
+
+fn claude_path_is_desktop_config(path: &Path) -> bool {
+    path.components()
+        .any(|component| component.as_os_str().to_str() == Some("configLibrary"))
+        || path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("claude_desktop_config.json"))
 }
 
 fn resolve_paths(account: &Account) -> (Option<PathBuf>, Option<PathBuf>) {
@@ -2567,11 +2625,22 @@ mod tests {
     fn claude_writer_applies_client_model_slots() {
         let dir = temp_dir("claude-model-slots");
         let path = dir.join("settings.json");
+        fs::write(
+            &path,
+            json!({
+                "env": {
+                    "KEEP_EXISTING": "1",
+                    "ANTHROPIC_AUTH_TOKEN": "sk-old-token"
+                },
+                "unknown_top_level": {"keep": true}
+            })
+            .to_string(),
+        )
+        .unwrap();
         let mut account = client_account(AccountClientKind::ClaudeCode);
-        account.client_options.insert(
-            "config_path".into(),
-            Value::String(path.display().to_string()),
-        );
+        account.provider = "anthropic".into();
+        account.auth_mode = crate::accounts::AccountAuthMode::ApiKey;
+        account.upstream = "https://anthropic-compatible.example.com".into();
         account.client_options.insert(
             "model_map".into(),
             json!({
@@ -2582,12 +2651,23 @@ mod tests {
             }),
         );
 
-        let report = apply_claude(&account, false).unwrap();
+        let report = apply_claude_to_path(&account, false, path.clone()).unwrap();
         assert!(report.ok);
         let written: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            report.config_path.as_deref(),
+            Some(path.to_string_lossy().as_ref())
+        );
         assert_eq!(written["env"]["ANTHROPIC_BASE_URL"], account.upstream);
         assert_eq!(written["env"]["ANTHROPIC_API_KEY"], account.api_key);
+        assert!(written["env"].get("ANTHROPIC_AUTH_TOKEN").is_none());
+        assert_eq!(written["env"]["KEEP_EXISTING"], "1");
+        assert_eq!(written["unknown_top_level"]["keep"], true);
         assert_eq!(written["env"]["ANTHROPIC_MODEL"], "claude-sonnet-4-5");
+        assert_eq!(
+            written["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"],
+            "claude-sonnet-4-5"
+        );
         assert_eq!(
             written["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"],
             "claude-opus-4-5"
@@ -2595,6 +2675,121 @@ mod tests {
         assert_eq!(
             written["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"],
             "claude-haiku-4-5"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn claude_cli_path_ignores_desktop_config_path() {
+        let home = Path::new(r"C:\Users\tester");
+        let mut cli = client_account(AccountClientKind::ClaudeCode);
+        cli.client_surface = AccountClientSurface::Cli;
+        cli.client_options.insert(
+            "config_path".into(),
+            Value::String(
+                r"C:\Users\tester\AppData\Roaming\Claude\claude_desktop_config.json".into(),
+            ),
+        );
+        assert_eq!(
+            claude_config_path_for_home(&cli, home),
+            home.join(".claude").join("settings.json")
+        );
+
+        cli.client_options.insert(
+            "config_path".into(),
+            Value::String(r"D:\tools\claude\my-settings.json".into()),
+        );
+        assert_eq!(
+            claude_config_path_for_home(&cli, home),
+            PathBuf::from(r"D:\tools\claude\my-settings.json")
+        );
+
+        let mut desktop = client_account(AccountClientKind::ClaudeCode);
+        desktop.client_surface = AccountClientSurface::Desktop;
+        desktop.client_options.insert(
+            "config_path".into(),
+            Value::String(r"C:\Users\tester\Desktop\configLibrary\deecodex.json".into()),
+        );
+        assert_eq!(
+            claude_config_path_for_home(&desktop, home),
+            PathBuf::from(r"C:\Users\tester\Desktop\configLibrary\deecodex.json")
+        );
+    }
+
+    #[test]
+    fn claude_cli_apply_honors_custom_config_path() {
+        let dir = temp_dir("claude-cli-custom-path");
+        let path = dir.join("custom-settings.json");
+        let mut account = client_account(AccountClientKind::ClaudeCode);
+        account.client_surface = AccountClientSurface::Cli;
+        account.client_options.insert(
+            "config_path".into(),
+            Value::String(path.display().to_string()),
+        );
+
+        let report = apply(&mut account, false).unwrap();
+        assert!(report.ok);
+        assert_eq!(
+            report.config_path.as_deref(),
+            Some(path.to_string_lossy().as_ref())
+        );
+        let written: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["env"]["ANTHROPIC_BASE_URL"], account.upstream);
+        assert!(account.last_applied_at.is_some());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn command_status_resolves_cmd_shim() {
+        let dir = temp_dir("claude-cmd-status");
+        let cmd = dir.join("claude.cmd");
+        fs::write(
+            &cmd,
+            "@ECHO off\r\n@echo 9.9.9 (Claude Code)\r\n@exit /b 0\r\n",
+        )
+        .unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let resolved = resolve_command_path_in("claude", Some(dir.as_os_str()), cwd.as_path());
+        assert_eq!(resolved, cmd);
+
+        let status = command_status_at("claude", &resolved);
+        assert!(status.installed, "{:?}", status.error);
+        assert_eq!(status.version.as_deref(), Some("9.9.9 (Claude Code)"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn status_reports_installed_when_npm_claude_resolves() {
+        let resolved = resolve_command_path("claude");
+        if !resolved
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd"))
+        {
+            return;
+        }
+        let dir = temp_dir("claude-status-installed");
+        let mut account = client_account(AccountClientKind::ClaudeCode);
+        account.client_surface = AccountClientSurface::Cli;
+        account.client_options.insert(
+            "config_path".into(),
+            Value::String(dir.join("settings.json").display().to_string()),
+        );
+
+        let report = status(&account);
+        assert!(report.command.installed, "{:?}", report.command.error);
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "cli_missing"),
+            "{:?}",
+            report.diagnostics
         );
 
         let _ = fs::remove_dir_all(dir);
@@ -2949,13 +3144,9 @@ mod tests {
         let dir = temp_dir("claude-proxy");
         let path = dir.join("settings.json");
         let mut account = client_account(AccountClientKind::ClaudeCode);
-        account.client_options.insert(
-            "config_path".into(),
-            Value::String(path.display().to_string()),
-        );
         enable_proxy_recording(&mut account, "http://127.0.0.1:4888", "dee-proxy-token");
 
-        let report = apply_claude(&account, false).unwrap();
+        let report = apply_claude_to_path(&account, false, path.clone()).unwrap();
         assert!(report.ok);
         let written: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
