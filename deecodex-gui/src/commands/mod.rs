@@ -7293,6 +7293,261 @@ pub fn get_endpoint_templates() -> Result<Value, String> {
 
 // ── 模型列表获取 ──────────────────────────────────────────────────────────
 
+// 官方目录从选中账号实时读取，不能用本地模板推断账号可用模型。
+#[derive(Default, Serialize)]
+pub struct CodexCatalog {
+    models: Vec<String>,
+    hidden: std::collections::BTreeSet<String>,
+    #[serde(skip)]
+    after: Option<String>,
+}
+
+fn parse_codex_catalog_page(body: &Value) -> Result<CodexCatalog, String> {
+    let rows = body
+        .get("models")
+        .or_else(|| body.get("data"))
+        .and_then(Value::as_array)
+        .ok_or("官方模型目录格式异常，已保留原列表")?;
+    let mut page = CodexCatalog::default();
+    let mut seen = std::collections::HashSet::new();
+    for row in rows {
+        let name = row
+            .get("slug")
+            .or_else(|| row.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or("官方目录缺少模型标识，已保留原列表")?;
+        if !seen.insert(name) {
+            continue;
+        }
+        page.models.push(name.to_owned());
+        if row
+            .get("visibility")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v != "list")
+        {
+            page.hidden.insert(name.to_owned());
+        }
+    }
+    if page.models.is_empty() {
+        return Err("官方账号未返回模型，已保留原列表".into());
+    }
+    if body["has_more"] == true {
+        page.after = Some(
+            body["last_id"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| page.models.last().unwrap())
+                .to_owned(),
+        );
+    }
+    Ok(page)
+}
+
+async fn read_codex_catalog(request: reqwest::RequestBuilder) -> Result<CodexCatalog, String> {
+    let mut catalog = CodexCatalog::default();
+    let mut seen = std::collections::HashSet::new();
+    let mut cursors = std::collections::HashSet::new();
+    let mut next = None;
+    loop {
+        let mut req = request.try_clone().ok_or("无法创建模型目录请求")?;
+        if let Some(after) = next {
+            req = req.query(&[("after", after)]);
+        }
+        let response = req
+            .send()
+            .await
+            .map_err(|e| format!("官方模型目录请求失败：{}", e.without_url()))?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "官方模型目录返回 HTTP {}，请检查当前账号登录及工作区权限",
+                response.status().as_u16()
+            ));
+        }
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|_| "无法解析官方模型目录，已保留原列表")?;
+        let page = parse_codex_catalog_page(&body)?;
+        for model in page.models {
+            if seen.insert(model.clone()) {
+                if page.hidden.contains(&model) {
+                    catalog.hidden.insert(model.clone());
+                }
+                catalog.models.push(model);
+            }
+        }
+        let Some(after) = page.after else {
+            return Ok(catalog);
+        };
+        if !cursors.insert(after.clone()) {
+            return Err("官方目录分页重复，已保留原列表".into());
+        }
+        next = Some(after);
+    }
+}
+
+fn apply_codex_catalog(endpoint: &mut deecodex::accounts::EndpointConfig, catalog: &CodexCatalog) {
+    endpoint.known_models.clone_from(&catalog.models);
+    // 已有模型的开关及协议覆盖由用户管理。新发现的隐藏项仅在管理页列出。
+    for model in &catalog.hidden {
+        endpoint
+            .model_profiles
+            .entry(model.clone())
+            .or_insert_with(|| deecodex::accounts::ModelProfile {
+                enabled: false,
+                ..Default::default()
+            });
+    }
+}
+
+// Codex 原生登录和平台密钥的目录属于不同服务，不能跨服务重试凭据。
+fn codex_catalog_request(
+    client: &reqwest::Client,
+    native_login: bool,
+    workspace: Option<&str>,
+    client_version: &str,
+) -> reqwest::RequestBuilder {
+    let mut request = if native_login {
+        client
+            .get(format!("{}/models", handlers::CODEX_OFFICIAL_BASE_URL))
+            .query(&[("client_version", client_version)])
+            .header("Originator", "codex_desktop")
+            .header("User-Agent", concat!("DEX-AI/", env!("CARGO_PKG_VERSION")))
+    } else {
+        client.get("https://api.openai.com/v1/models")
+    };
+    if native_login {
+        if let Some(id) = workspace.map(str::trim).filter(|id| !id.is_empty()) {
+            request = request.header("ChatGPT-Account-ID", id);
+        }
+    }
+    request.header("Accept", "application/json")
+}
+
+// 仅用本机 Codex 记录的客户端版本，不把其他账号的模型或权限当成本账号的结果。
+fn codex_catalog_version() -> String {
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| deecodex::config::home_dir().map(|p| p.join(".codex")))
+        .and_then(|p| std::fs::read(p.join("models_cache.json")).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|cache| {
+            cache["client_version"]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "0.177.4".to_owned())
+}
+
+#[tauri::command]
+pub async fn fetch_codex_catalog(
+    manager: State<'_, ServerManager>,
+    account_id: Option<String>,
+    endpoint_id: Option<String>,
+    api_key: Option<String>,
+) -> Result<CodexCatalog, String> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let data_dir = manager.data_dir.lock().await.clone();
+    let mut native_login = false;
+    let mut workspace = None;
+    let mut target = None;
+    let key = if let Some(key) = secret_override(api_key) {
+        // 手工输入、尚未保存的凭据只用于预览，不能覆盖已保存账号的目录。
+        key
+    } else {
+        let id = account_id.ok_or("请先登录 Codex 官方账号或填写凭据")?;
+        let store = deecodex::accounts::load_accounts(&data_dir);
+        let mut account = store
+            .accounts
+            .iter()
+            .find(|a| a.id == id && a.provider == "codex")
+            .cloned()
+            .ok_or("未找到对应的 Codex 官方账号")?;
+        let endpoint = match endpoint_id.as_deref() {
+            Some(eid) => account.endpoints.iter().find(|e| e.id == eid),
+            None => endpoint_for_account_in_store(&account, &store),
+        }
+        .ok_or("未找到当前账号的模型端点")?;
+        target = Some((id.clone(), endpoint.id.clone()));
+        let previous = account.client_options.get("oauth").cloned();
+        if refresh_oauth_token_if_needed(&mut account, &client)
+            .await
+            .is_some()
+        {
+            return Err("Codex 官方登录已过期，刷新失败，请重新登录".into());
+        }
+        if account.client_options.get("oauth") != previous.as_ref() {
+            // 刷新后立即保存新登录信息，即使随后请求目录失败也不能丢掉更新。
+            let (updated, saved) =
+                mutate_account_store(&data_dir, "保存登录信息失败", |store| {
+                    let saved = store
+                        .accounts
+                        .iter_mut()
+                        .find(|a| a.id == id)
+                        .ok_or("账号不存在")?;
+                    saved.api_key.clone_from(&account.api_key);
+                    saved
+                        .client_options
+                        .insert("oauth".into(), account.client_options["oauth"].clone());
+                    Ok(saved.clone())
+                })?;
+            sync_account_mutation_to_running_state(&manager, &updated, &saved).await;
+        }
+        native_login = matches!(
+            account.auth_mode,
+            deecodex::accounts::AccountAuthMode::OAuth
+        );
+        if let Some(token) = account_oauth_token(&account) {
+            native_login = true;
+            workspace = Some(token.account_id);
+            non_empty_override(Some(token.access_token)).unwrap_or(account.api_key)
+        } else {
+            account.api_key
+        }
+    };
+    if key.trim().is_empty() {
+        return Err("请先登录 Codex 官方账号或填写凭据".into());
+    }
+    let version = if native_login {
+        codex_catalog_version()
+    } else {
+        String::new()
+    };
+    let request = codex_catalog_request(&client, native_login, workspace.as_deref(), &version);
+    let catalog = read_codex_catalog(request.bearer_auth(key.trim())).await?;
+    if let Some((id, eid)) = target {
+        let (store, account) =
+            mutate_account_store(&data_dir, "保存官方模型目录失败", |store| {
+                let account = store
+                    .accounts
+                    .iter_mut()
+                    .find(|a| a.id == id)
+                    .ok_or("账号不存在")?;
+                let endpoint = account
+                    .endpoints
+                    .iter_mut()
+                    .find(|e| e.id == eid)
+                    .ok_or("端点不存在")?;
+                apply_codex_catalog(endpoint, &catalog);
+                account.updated_at = deecodex::accounts::now_secs();
+                Ok(account.clone())
+            })?;
+        deecodex::codex_config::save_account_model_cache(&data_dir, &id, &eid, &catalog.models)
+            .map_err(|e| format!("模型已获取，但保存目录缓存失败：{e}"))?;
+        sync_account_mutation_to_running_state(&manager, &store, &account).await;
+        refresh_codex_model_catalog_after_fetch(&manager, Some(&(data_dir, id, eid))).await;
+    }
+    Ok(catalog)
+}
+
 /// 从上游获取模型列表（传入 account_id 时自动查真实 Key）
 #[tauri::command]
 pub async fn fetch_upstream_models(
@@ -7366,17 +7621,14 @@ pub async fn fetch_upstream_models(
         )
     };
 
-    if should_use_known_model_list(&profile, &upstream, endpoint_kind.as_deref(), oauth_account)
-        && !profile.known_models.is_empty()
-    {
-        tracing::warn!(
-            provider = %profile.slug,
-            upstream = %upstream,
-            "官方 OAuth 账号不探测真实 /models，按 CLIProxyAPI registry 模式使用内置模型列表"
-        );
-        persist_fetched_models(cache_target.as_ref(), &profile.known_models);
-        refresh_codex_model_catalog_after_fetch(&manager, cache_target.as_ref()).await;
-        return Ok(profile.known_models);
+    if use_codex_catalog(&profile, &upstream, endpoint_kind.as_deref(), oauth_account) {
+        let (account_id, endpoint_id, key) = match cache_target {
+            Some((_, id, eid)) => (Some(id), Some(eid), None),
+            None => (None, None, Some(api_key)),
+        };
+        return fetch_codex_catalog(manager, account_id, endpoint_id, key)
+            .await
+            .map(|catalog| catalog.models);
     }
 
     let urls = model_discovery_urls(&profile, &upstream, &api_key);
@@ -7596,7 +7848,7 @@ fn upstream_is_codex_official(upstream: &str) -> bool {
     normalized.contains("chatgpt.com/backend-api/codex")
 }
 
-fn should_use_known_model_list(
+fn use_codex_catalog(
     profile: &deecodex::providers::ProviderProfile,
     upstream: &str,
     endpoint_kind: Option<&str>,
@@ -10327,6 +10579,144 @@ mod tests {
             Value::String("https://gateway.example.com/v1".into())
         );
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn codex_catalog_routes_login_separately_from_api_key() {
+        let client = reqwest::Client::new();
+        let official = codex_catalog_request(&client, true, Some("team"), "0.177.4")
+            .build()
+            .unwrap();
+        assert_eq!(
+            official.url().as_str(),
+            "https://chatgpt.com/backend-api/codex/models?client_version=0.177.4"
+        );
+        assert_eq!(official.headers()["chatgpt-account-id"], "team");
+        let key = codex_catalog_request(&client, false, None, "0.177.4")
+            .build()
+            .unwrap();
+        assert_eq!(key.url().as_str(), "https://api.openai.com/v1/models");
+        assert!(key.headers().get("chatgpt-account-id").is_none());
+        let personal = codex_catalog_request(&client, true, None, "0.180.1")
+            .build()
+            .unwrap();
+        assert_eq!(personal.url().query(), Some("client_version=0.180.1"));
+        assert!(personal.headers().get("chatgpt-account-id").is_none());
+    }
+
+    #[tokio::test]
+    async fn codex_catalog_new_account_and_forbidden_refresh() {
+        use axum::{routing::get, Json, Router};
+        let app = Router::new().route(
+            "/backend-api/codex/models",
+            get(
+                |uri: axum::http::Uri, headers: axum::http::HeaderMap| async move {
+                    if uri.query() != Some("client_version=0.177.4")
+                        || headers.get("chatgpt-account-id").is_none()
+                    {
+                        return Err(axum::http::StatusCode::FORBIDDEN);
+                    }
+                    Ok(Json(
+                        json!({"models":[{"slug":"from-server","visibility":"list"}]}),
+                    ))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut ep = codex_official_endpoint_config("new");
+        for workspace in [Some("workspace"), None] {
+            let mut req = codex_catalog_request(&client, true, workspace, "0.177.4")
+                .build()
+                .unwrap();
+            let url = req.url_mut();
+            url.set_scheme("http").unwrap();
+            url.set_ip_host(address.ip()).unwrap();
+            url.set_port(Some(address.port())).unwrap();
+            let result =
+                read_codex_catalog(reqwest::RequestBuilder::from_parts(client.clone(), req)).await;
+            if workspace.is_some() {
+                apply_codex_catalog(&mut ep, &result.unwrap());
+            } else {
+                assert!(result.err().unwrap().contains("403"));
+            }
+            assert_eq!(ep.known_models, vec!["from-server"]);
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn codex_catalog_keeps_all_models_and_upstream_order() {
+        let mut rows: Vec<_> = (1..=12)
+            .map(|i| json!({"slug":format!("future-{i}"),"visibility":"list"}))
+            .collect();
+        rows.push(json!({"slug":"future-1"}));
+        rows.push(json!({"slug":"hidden-model","visibility":"hide"}));
+        let page = parse_codex_catalog_page(&json!({"models":rows})).unwrap();
+        assert_eq!(page.models.len(), 13);
+        assert_eq!(page.models[11], "future-12");
+        assert_eq!(page.models[12], "hidden-model");
+        assert!(page.hidden.contains("hidden-model"));
+        assert!(page.after.is_none());
+    }
+
+    #[test]
+    fn codex_catalog_handles_pagination_and_invalid_responses() {
+        let page = parse_codex_catalog_page(
+            &json!({"data":[{"id":"one"},{"id":"two"}],"has_more":true,"last_id":"two"}),
+        )
+        .unwrap();
+        assert_eq!(page.after.as_deref(), Some("two"));
+        assert_eq!(page.models, vec!["one", "two"]);
+        for value in [
+            json!({"error":"failed"}),
+            json!({"models":[]}),
+            json!({"data":[{"id":"  "}]}),
+        ] {
+            assert!(parse_codex_catalog_page(&value).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_catalog_gets_every_page_and_preserves_preferences() {
+        use axum::{routing::get, Json, Router};
+        let app = Router::new().route("/models", get(|uri: axum::http::Uri| async move {
+            if uri.query() == Some("after=m8") {
+                Json(json!({"data":[{"id":"m8"},{"id":"new-model"},{"id":"hidden","visibility":"hide"}]}))
+            } else {
+                let models:Vec<_> = (1..=8).map(|i|json!({"slug":format!("m{i}")})).collect();
+                Json(json!({"models":models,"has_more":true,"last_id":"m8"}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let catalog = read_codex_catalog(client.get(format!("http://{address}/models")))
+            .await
+            .unwrap();
+        assert_eq!(catalog.models.len(), 10);
+        let mut endpoint = codex_official_endpoint_config("test");
+        endpoint.known_models = vec!["removed".into()];
+        endpoint.model_profiles.insert(
+            "m1".into(),
+            serde_json::from_value(json!({"enabled":false})).unwrap(),
+        );
+        apply_codex_catalog(&mut endpoint, &catalog);
+        assert!(!endpoint.model_profiles["m1"].enabled);
+        assert!(!endpoint.model_profiles["hidden"].enabled);
+        assert_eq!(endpoint.known_models[8], "new-model");
+        assert!(!endpoint.known_models.iter().any(|m| m == "removed"));
+        assert!(
+            read_codex_catalog(client.get(format!("http://{address}/missing")))
+                .await
+                .err()
+                .unwrap()
+                .contains("404")
+        );
+        server.abort();
     }
 
     #[test]

@@ -2053,7 +2053,7 @@ function renderAccountDetail() {
     <div id="codexAccountModelList" class="codex-model-table">
       ${modelRows}
     </div>
-    <div class="section-hint">启用后 Codex 客户端可见且可调用，停用后看不到也调不到；协议默认跟随账号“上游 API 类型”。官方账号使用内置官方模型列表，中转账号可点击上方按钮探测 /models。</div>
+    <div class="section-hint">启用后 Codex 客户端可见且可调用，停用后看不到也调不到；协议默认跟随账号“上游 API 类型”。官方账号实时获取当前账号的完整目录，新增隐藏模型默认关闭。获取失败时保留之前的列表。</div>
   </section>`;
   const passthroughModel = responsesDirect || ep.kind === 'codex_official' || ep.kind === 'CodexOfficial';
   const visionSectionTitle = passthroughModel ? '图片处理' : '其他模型图片处理';
@@ -3064,6 +3064,7 @@ async function pollOAuthAccountLogin() {
     if (result.status === 'success') {
       stopOAuthLoginPolling();
       showToast('官方账号登录成功', 'success');
+      if (result.account?.provider === 'codex') await refreshModelsAfterSavedDesktopCodexAccount(result.account);
       await loadAccountsData();
       if (result.account) {
         selectedClientKind = accountClientKind(result.account);
@@ -3142,7 +3143,7 @@ async function refreshModelsAfterSavedDesktopCodexAccount(account) {
     if (Array.isArray(models) && models.length) {
       upstreamModels = models;
       const endpoint = currentEndpoint(editingAccount);
-      if (endpoint) appendKnownModels(endpoint, models);
+      if (endpoint && editingAccount?.id === id && account.provider !== 'codex') appendKnownModels(endpoint, models);
       console.info('[accounts] 已刷新保存后的 Codex 桌面端账号模型缓存:', id, models.length);
     }
   } catch (e) {
@@ -4377,12 +4378,25 @@ async function fetchCodexAccountModels() {
     showToast('请先填写上游 URL', 'error');
     return;
   }
+  const account = editingAccount;
+  const endpoint = currentEndpoint(account);
+  const official = account?.provider === 'codex' && endpointIsCodexOfficial({ kind: endpointKind });
+  const args = buildEditingUpstreamProbeArgs(upstream, apiKey, endpointKind);
+  if (official && account?.id && !args.apiKey) args.accountId = account.id;
   try {
-    const models = await invoke('fetch_upstream_models', buildEditingUpstreamProbeArgs(upstream, apiKey, endpointKind));
+    const catalog = official ? await invoke('fetch_codex_catalog', {
+      accountId: args.accountId, endpointId: endpoint?.id, apiKey: args.apiKey,
+    }) : null;
+    const models = official ? catalog.models : await invoke('fetch_upstream_models', args);
+    if (editingAccount !== account || currentEndpoint(account) !== endpoint) return;
     if (Array.isArray(models) && models.length) {
-      const endpoint = currentEndpoint(editingAccount);
       if (endpoint) {
+        syncModelProfilesFromForm();
         endpoint.known_models = models;
+        const profiles = endpoint.model_profiles ||= {};
+        for (const name of catalog?.hidden || []) {
+          profiles[name] ??= { enabled: false, vision_mode: 'inherit', endpoint_override: null };
+        }
         ensureModelProfiles(endpoint, models);
       }
       renderCodexModelList();
@@ -4393,7 +4407,10 @@ async function fetchCodexAccountModels() {
       showToast('上游未返回模型', 'warn');
     }
   } catch (e) {
-    if (statusEl) statusEl.innerHTML = '<span class="status-error">获取失败</span>';
+    if (editingAccount !== account || currentEndpoint(account) !== endpoint) return;
+    const reason = String(e).match(/HTTP \d{3}/)?.[0];
+    const previous = endpoint?.known_models?.length ? '已保留原列表' : '当前账号暂无模型列表';
+    if (statusEl) statusEl.innerHTML = `<span class="status-error">获取失败${reason ? `（${reason}）` : ''}，${previous}</span>`;
     showToast('获取模型列表失败: ' + e, 'error');
   }
 }

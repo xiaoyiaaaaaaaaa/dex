@@ -996,3 +996,43 @@ assert.strictEqual(context.clientProviderDefaults('claude_code', 'glm').upstream
 assert.strictEqual(context.clientProviderDefaults('claude_code', 'glm').default_model, 'glm-5.1');
 
 console.log('accounts render smoke ok');
+
+// 验证官方按钮使用当前账号，返回数量不限于内置模板，错误时不覆盖旧目录。
+(async () => {
+  const ep = { id: 'ep', kind: 'codex_official', known_models: ['old'], model_profiles: { m1: { enabled: false } } };
+  context.editingAccount = { id:'saved', provider:'codex', client_kind:'codex', endpoints:[ep] };
+  const controls = { edit_upstream: {value:'https://chatgpt.com/backend-api/codex'}, edit_endpoint_kind:{value:ep.kind}, codexModelFetchStatus:{}, codexAccountModelList:{} };
+  context.document = {
+    getElementById: id => controls[id],
+    querySelectorAll: selector => selector.includes('model-enabled-toggle')
+      ? [{getAttribute: () => 'm2', checked: false}] : [],
+  };
+  const models = Array.from({length:13}, (_,i) => `m${i}`);
+  context.showToast = () => {};
+  context.invoke = async (cmd, args) => {
+    assert.strictEqual(cmd,'fetch_codex_catalog');
+    assert.strictEqual(args.accountId,'saved');
+    assert.strictEqual(args.endpointId,'ep');
+    return { models, hidden: ['m12'] };
+  };
+  await context.fetchCodexAccountModels();
+  assert.strictEqual(ep.known_models.length,13);
+  assert(controls.codexModelFetchStatus.innerHTML.includes('13'));
+  assert(controls.codexAccountModelList.innerHTML.includes('m12'));
+  assert.strictEqual(ep.model_profiles.m1.enabled,false);
+  assert.strictEqual(ep.model_profiles.m2.enabled,false);
+  assert.strictEqual(ep.model_profiles.m12.enabled,false);
+  context.invoke = async () => { throw new Error('HTTP 403'); };
+  await context.fetchCodexAccountModels();
+  assert.strictEqual(ep.known_models.length,13);
+  assert(controls.codexModelFetchStatus.innerHTML.includes('失败'));
+  assert(controls.codexModelFetchStatus.innerHTML.includes('HTTP 403'));
+  assert(controls.codexModelFetchStatus.innerHTML.includes('已保留原列表'));
+  ep.known_models = [];
+  await context.fetchCodexAccountModels();
+  assert(controls.codexModelFetchStatus.innerHTML.includes('暂无模型列表'));
+  context.invoke = async () => ({ models: ['fresh'], hidden: [] });
+  await context.fetchCodexAccountModels();
+  assert.strictEqual(ep.known_models[0], 'fresh');
+  console.log('官方账号动态模型目录测试通过');
+})().catch(error => { console.error(error); process.exitCode = 1; });

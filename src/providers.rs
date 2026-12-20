@@ -396,15 +396,7 @@ pub fn get_provider_profiles() -> Vec<ProviderProfile> {
             "Codex 官方",
             "ChatGPT Codex 官方 OAuth 后端，使用账号登录而不是 API Key",
             "https://chatgpt.com/backend-api/codex",
-            vec![
-                "gpt-5.6-sol",
-                "gpt-5.6-terra",
-                "gpt-5.6-luna",
-                "gpt-5.5",
-                "gpt-5.4",
-                "gpt-5.4-mini",
-                "codex-auto-review",
-            ],
+            vec![], // 官方账号的目录由用户登录后实时获取。
             "OPENAI_CODEX_OAUTH",
             ProviderCapabilities {
                 parallel_tool_calls: true,
@@ -2966,20 +2958,8 @@ mod tests {
     }
 
     #[test]
-    fn codex_official_models_match_cliproxy_registry() {
-        let codex = profile_by_slug("codex");
-        assert_eq!(
-            codex.known_models,
-            vec![
-                "gpt-5.6-sol",
-                "gpt-5.6-terra",
-                "gpt-5.6-luna",
-                "gpt-5.5",
-                "gpt-5.4",
-                "gpt-5.4-mini",
-                "codex-auto-review",
-            ]
-        );
+    fn codex_official_has_no_static_model_fallback() {
+        assert!(profile_by_slug("codex").known_models.is_empty());
     }
 
     #[test]

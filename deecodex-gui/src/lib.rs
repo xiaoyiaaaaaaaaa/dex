@@ -1035,6 +1035,7 @@ pub fn run() {
             commands::import_client_accounts,
             commands::get_endpoint_templates,
             commands::fetch_upstream_models,
+            commands::fetch_codex_catalog,
             commands::fetch_balance,
             commands::test_upstream_connectivity,
             commands::test_vision_connectivity,
